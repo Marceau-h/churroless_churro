@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+from io import BytesIO
 from os import environ
 from pathlib import Path
 from datetime import datetime
@@ -8,6 +9,7 @@ from enum import StrEnum, auto
 from time import perf_counter_ns
 from typing import Optional, List, Union, Tuple, AsyncGenerator
 
+from PIL import Image
 from openai import AsyncOpenAI
 from tqdm.asyncio import tqdm
 
@@ -15,6 +17,7 @@ from typing import Never
 
 JOB_ID = environ.get("JOB_ID", environ.get("SLURM_JOB_ID", environ.get("SLURM_JOBID", None)))
 DATE = datetime.now().strftime('%Y%m%d_%H%M%S')
+
 
 def assert_never(arg: Never) -> Never:
     raise AssertionError("Expected code to be unreachable")
@@ -26,6 +29,8 @@ class ImageFormat(StrEnum):
     jpg = auto()
     webp = auto()
     gif = auto()
+    tif = auto()
+    tiff = auto()
 
     @classmethod
     def from_path(cls, path: Path) -> Optional["ImageFormat"]:
@@ -41,10 +46,28 @@ class ImageFormat(StrEnum):
                 return cls.webp
             case ".gif":
                 return cls.gif
+            case ".tif":
+                return cls.tif
+            case ".tiff":
+                return cls.tiff
             case _:
                 return None
 
-    def base64_prefix(self):
+    def needs_conversion(self) -> bool:
+        match self:
+            case ImageFormat.tif | ImageFormat.tiff:
+                return True
+            case _:
+                return False
+
+    def convert_to(self) -> ImageFormat:
+        match self:
+            case ImageFormat.tif | ImageFormat.tiff:
+                return ImageFormat.png
+            case _:
+                return self
+
+    def base64_prefix(self) -> str:
         match self:
             case ImageFormat.png:
                 return "data:image/png;base64,"
@@ -56,10 +79,12 @@ class ImageFormat(StrEnum):
                 return "data:image/webp;base64,"
             case ImageFormat.gif:
                 return "data:image/gif;base64,"
+            case ImageFormat.tif | ImageFormat.tiff:
+                return "data:image/png;base64,"
             case _:
                 assert_never(self)
 
-    def glob_pattern(self):
+    def glob_pattern(self) -> str:
         match self:
             case ImageFormat.png:
                 return "*.png"
@@ -71,6 +96,10 @@ class ImageFormat(StrEnum):
                 return "*.webp"
             case ImageFormat.gif:
                 return "*.gif"
+            case ImageFormat.tif:
+                return "*.tif"
+            case ImageFormat.tiff:
+                return "*.tiff"
             case _:
                 assert_never(self)
 
@@ -92,10 +121,17 @@ class ImageFile:
         return self.path.open("rb")
 
     def as_base64(self):
-        with self.open() as f:
-            image_data = f.read()
-            base64_data = base64.b64encode(image_data).decode("utf-8")
-            return f"{self.base64_prefix}{base64_data}"
+        if self.format.needs_conversion():
+            with Image.open(self.path) as img:
+                buf = BytesIO()
+                img.convert("RGB").save(buf, format="PNG")
+                image_data = buf.getvalue()
+        else:
+            with self.open() as f:
+                image_data = f.read()
+
+        base64_data = base64.b64encode(image_data).decode("utf-8")
+        return f"{self.base64_prefix}{base64_data}"
 
     @property
     def xml_name(self):
@@ -232,7 +268,7 @@ def find_images(
     files = set()
     for pattern in patterns:
         files |= {
-            ImageFile(path) for path in input_dir.glob(pattern) if path.is_file()
+            ImageFile(path) for path in input_dir.glob(pattern, case_sensitive=False) if path.is_file()
         }
 
     return list(files), {
@@ -309,9 +345,9 @@ async def main(
     Concurrency: {concurrency}
     Number of files: {len(input_files)}
     Prompt: {prompt}
-    
+
     At: {now.isoformat()}  
-    
+
     IDs:
         JOB_ID: {environ.get("JOB_ID")}
         SLURM_JOB_ID: {environ.get("SLURM_JOB_ID")}
@@ -396,7 +432,7 @@ if __name__ == "__main__":
         default=environ.get("CHURROLESS_MODEL", "mradermacher/churro-3B-GGUF:Q4_K_M"),
         help="Model name or identifier (default: CHURROLESS_MODEL or 'mradermacher/churro-3B-GGUF:Q4_K_M')"
     )
-    
+
     env_concurrency = environ.get("CHURROLESS_CONCURRENCY", "")
     default_concurrency = int(env_concurrency) if env_concurrency.isdigit() else 5
     parser.add_argument(
@@ -431,7 +467,7 @@ if __name__ == "__main__":
             base_out = Path(base_out)
         else:
             base_out = Path.cwd() / "outputs"
-            
+
         suffix = f"churroless_output_{f'job-{JOB_ID}' if JOB_ID is not None else f'date-{DATE}'}"
         output_dir = base_out / suffix
     else:
