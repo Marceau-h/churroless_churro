@@ -8,13 +8,11 @@ from pathlib import Path
 from datetime import datetime
 from enum import StrEnum, auto
 from time import perf_counter_ns
-from typing import Optional, List, Union, Tuple, AsyncGenerator
+from typing import Optional, List, Union, Tuple, AsyncGenerator, Never
 
 from PIL import Image
 from openai import AsyncOpenAI
 from tqdm.asyncio import tqdm
-
-from typing import Never
 
 JOB_ID = environ.get("JOB_ID", environ.get("SLURM_JOB_ID", environ.get("SLURM_JOBID", None)))
 DATE = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -66,7 +64,7 @@ class ImageFormat(StrEnum):
             case _:
                 return False
 
-    def convert_to(self) -> ImageFormat:
+    def convert_to(self) -> "ImageFormat":
         match self:
             case ImageFormat.tif | ImageFormat.tiff:
                 return ImageFormat.png
@@ -585,7 +583,7 @@ if __name__ == "__main__":
     parser.add_argument("--root-dir", help="Root directory for the first-stage directory glob (default: CHURROLESS_ROOT_DIR)")
     parser.add_argument("--dir-glob", help="Glob selecting input directories relative to --root-dir (default: CHURROLESS_DIR_GLOB)")
     parser.add_argument("--limit", type=int, default=None, help="Process only the first N matched directories while using a root dir (default: CHURROLESS_DIR_LIMIT)")
-    parser.add_argument("--run-group-id", help="Identifier shared by jobs submitted together (default generates one)"
+    parser.add_argument("--run-group-id", help="Identifier shared by jobs submitted together (default generates one")
     parser.add_argument("--params-file", default=None, help="Path for writing run metadata JSON (default: <output-dir>/params.json)")
     parser.add_argument(
         "--output-dir", "-o",
