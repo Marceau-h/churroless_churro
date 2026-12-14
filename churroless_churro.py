@@ -18,10 +18,15 @@ from typing import Never
 
 JOB_ID = environ.get("JOB_ID", environ.get("SLURM_JOB_ID", environ.get("SLURM_JOBID", None)))
 DATE = datetime.now().strftime('%Y%m%d_%H%M%S')
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+DEFAULT_MAX_TOKEN_RETRIES = 2
 
 
 def assert_never(arg: Never) -> Never:
     raise AssertionError("Expected code to be unreachable")
+
+class MaxTries(RuntimeError):
+    pass
 
 
 class ImageFormat(StrEnum):
@@ -174,11 +179,26 @@ async def wait_for_connection(
             await asyncio.sleep(interval)
 
 
+def _hit_max_output_tokens(response, max_output_tokens: Optional[int]) -> bool:
+    if max_output_tokens is None:
+        return False
+    incomplete_details = getattr(response, "incomplete_details", None)
+    if getattr(incomplete_details, "reason", None) == "max_output_tokens":
+        return True
+    if getattr(response, "status", None) == "incomplete" and incomplete_details is None:
+        return True
+    usage = getattr(response, "usage", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    return isinstance(output_tokens, int) and output_tokens >= max_output_tokens
+
+
 async def do_one_image(
         client: AsyncOpenAI,
         model: str,
         prompt: str,
         file: ImageFile,
+        max_output_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
+        max_token_retries: int = DEFAULT_MAX_TOKEN_RETRIES,
 ) -> Tuple[str, ImageFile]:
     image_url = await asyncio.to_thread(file.as_base64)
     create_kwargs = {
@@ -192,10 +212,24 @@ async def do_one_image(
                 ],
             }
         ],
-    )
     }
+    if max_output_tokens is not None:
+        create_kwargs["max_output_tokens"] = max_output_tokens
 
-    return response.output_text, file
+    total_attempts = max_token_retries + 1
+    for attempt in range(total_attempts):
+        response = await client.responses.create(**create_kwargs)
+        if not _hit_max_output_tokens(response, max_output_tokens):
+            return response.output_text, file
+        if attempt == max_token_retries:
+            warnings.warn(
+                f"{file} hit max_output_tokens ({max_output_tokens}) on all {total_attempts} attempts; keeping truncated output",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return response.output_text, file
+
+    raise MaxTries(f"Unexpected error: failed to process {file} after {total_attempts} attempts")
 
 
 async def do_one_image_file_api(
@@ -232,15 +266,28 @@ async def do_multiple_images(
         prompt: str,
         files: List[ImageFile],
         concurrency: int,
-) -> AsyncGenerator[Tuple[str, ImageFile], None]:
+        max_output_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
+        max_token_retries: int = DEFAULT_MAX_TOKEN_RETRIES,
+) -> AsyncGenerator[Tuple[Optional[str], ImageFile, Optional[Exception]], None]:
     semaphore = asyncio.Semaphore(concurrency)
 
-    async def process_image(file: ImageFile) -> Tuple[str, ImageFile]:
+    async def process_image(file: ImageFile) -> Tuple[Optional[str], ImageFile, Optional[Exception]]:
         async with semaphore:
-            return await do_one_image(client, model, prompt, file)
+            try:
+                result_xml, result_file = await do_one_image(
+                    client,
+                    model,
+                    prompt,
+                    file,
+                    max_output_tokens=max_output_tokens,
+                    max_token_retries=max_token_retries,
+                )
+                return result_xml, result_file, None
+            except Exception as exc:
+                return None, file, exc
 
     tasks = [asyncio.create_task(process_image(file)) for file in files]
-    for task in tqdm(tasks, total=len(files)):
+    for task in tqdm.as_completed(tasks, total=len(files)):
         yield await task
 
 
@@ -276,7 +323,7 @@ def find_input_directories(root_dir: Union[str, Path], dir_glob: str, limit: Opt
 
 def find_images(
         input_dir: Union[str, Path, None] = None,
-        image_formats: Optional[List[Union[ImageFormat]]] = None,
+        image_formats: Optional[List[ImageFormat]] = None,
         glob_prefix: Optional[str] = None,
         root_dir: Union[str, Path, None] = None,
         dir_glob: Optional[str] = None,
@@ -331,7 +378,7 @@ def find_images(
 
     if image_formats is None:
         image_formats = environ.get("CHURROLESS_IMAGE_FORMATS", "png").split(",")
-        image_formats = [ImageFormat(fmt.strip()) for fmt in image_formats]
+        image_formats = [ImageFormat(fmt.strip().lower()) for fmt in image_formats if fmt.strip()]
     assert len(image_formats) > 0, "At least one image format must be specified"
     assert all(isinstance(fmt, ImageFormat) for fmt in image_formats), "All image formats must be valid ImageFormat values"
 
@@ -389,6 +436,8 @@ async def main(
         concurrency: Optional[int] = None,
         host_url: Optional[str] = None,
         api_key: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        max_token_retries: int = DEFAULT_MAX_TOKEN_RETRIES,
 ) -> dict:
     if prompt is None:
         prompt_file = environ.get("CHURROLESS_PROMPT_FILE", None)
@@ -420,6 +469,12 @@ async def main(
         api_key = environ.get("CHURROLESS_KEY", "dummy")
     assert isinstance(api_key, str) and len(api_key) > 0, "API key must be a non-empty string"
 
+    if max_output_tokens is None:
+        env_max_tokens = environ.get("CHURROLESS_MAX_OUTPUT_TOKENS")
+        max_output_tokens = int(env_max_tokens) if env_max_tokens else DEFAULT_MAX_OUTPUT_TOKENS
+    assert isinstance(max_output_tokens, int) and max_output_tokens > 0, "max_output_tokens must be a positive integer"
+    assert isinstance(max_token_retries, int) and max_token_retries >= 0, "max_token_retries must be a non-negative integer"
+
     if output_dir is None:
         output_dir = environ.get(
             "CHURROLESS_OUTPUT_DIR",
@@ -430,22 +485,26 @@ async def main(
     output_dir.mkdir(parents=True, exist_ok=True)
     assert output_dir.is_dir(), f"{output_dir} is not a directory"
 
-    client = AsyncOpenAI(
+    num_files_out = 0
+    failed_files = []
+    async with AsyncOpenAI(
         base_url=host_url,
         api_key=api_key,
-    )
-    await wait_for_connection(client)
+    ) as client:
+        if not await wait_for_connection(client):
+            raise RuntimeError(f"Could not connect to {host_url}")
 
-    now = datetime.now()
-    now_pf = perf_counter_ns()
+        now = datetime.now()
+        now_pf = perf_counter_ns()
 
-    print(f"""\
+        print(f"""\
     Starting with the following parameters:
     Job ID: {JOB_ID or "N/A"}
     Model: {model}
     Host URL: {host_url}
     Output directory: {output_dir}
     Concurrency: {concurrency}
+    Max output tokens: {max_output_tokens}
     Number of files: {len(input_files)}
     Prompt: {prompt}
 
@@ -457,15 +516,29 @@ async def main(
         SLURM_JOBID: {environ.get("SLURM_JOBID")}
     """)
 
-    async for result_xml, result_image in do_multiple_images(
-            client=client,
-            model=model,
-            prompt=prompt,
-            files=input_files,
-            concurrency=concurrency,
-    ):
-        with (output_dir / result_image.xml_name).open(mode="w", encoding="utf-8") as f:
-            f.write(result_xml)
+        async for result_xml, result_image, error in do_multiple_images(
+                client=client,
+                model=model,
+                prompt=prompt,
+                files=input_files,
+                concurrency=concurrency,
+                max_output_tokens=max_output_tokens,
+                max_token_retries=max_token_retries,
+        ):
+            if error is not None:
+                error_msg = f"{type(error).__name__}: {error}"
+                warnings.warn(f"Failed to process {result_image}: {error_msg}", RuntimeWarning, stacklevel=2)
+                failed_files.append({"file": str(result_image), "error": error_msg})
+                continue
+            image_output_dir = output_dir / result_image.output_subdir if result_image.output_subdir else output_dir
+            image_output_dir.mkdir(parents=True, exist_ok=True)
+            with (image_output_dir / result_image.xml_name).open(mode="w", encoding="utf-8") as f:
+                f.write(result_xml)
+            num_files_out += 1
+
+    if num_files_out == 0:
+        first_error = failed_files[0]["error"] if failed_files else "unknown error"
+        raise RuntimeError(f"All {len(input_files)} input files failed (first error: {first_error})")
 
     later_now = datetime.now()
     later_now_pf = perf_counter_ns()
@@ -477,13 +550,16 @@ async def main(
         "output_dir": output_dir.as_posix(),
         "input_files": [str(f) for f in input_files],
         "num_files_in": len(input_files),
-        "num_files_out": len(list(output_dir.iterdir())),
+        "num_files_out": num_files_out,
+        "num_files_failed": len(failed_files),
+        "failed_files": failed_files,
 
         "host_url": host_url,
         "model": model,
         "prompt": prompt,
 
         "concurrency": concurrency,
+        "max_output_tokens": max_output_tokens,
         "start_time": now.isoformat(),
         "time_spent": time_spent,
         "end_time": later_now.isoformat(),
@@ -560,10 +636,19 @@ if __name__ == "__main__":
         default=environ.get("CHURROLESS_KEY", "dummy"),
         help="API key for the server (default: CHURROLESS_KEY or 'dummy')"
     )
+    env_max_output_tokens = environ.get("CHURROLESS_MAX_OUTPUT_TOKENS", "")
+    default_max_output_tokens = int(env_max_output_tokens) if env_max_output_tokens.isdigit() else DEFAULT_MAX_OUTPUT_TOKENS
+    parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=default_max_output_tokens,
+        help=f"Maximum tokens generated per page before retrying (default: CHURROLESS_MAX_OUTPUT_TOKENS or {DEFAULT_MAX_OUTPUT_TOKENS})"
+    )
 
     args = parser.parse_args()
+    if args.max_output_tokens <= 0:
+        parser.error("--max-output-tokens must be a positive integer")
 
-    # Parse image formats
     image_formats = [
         ImageFormat(fmt.strip().lower()) for fmt in args.image_formats.split(",") if fmt.strip()
     ]
@@ -632,6 +717,7 @@ if __name__ == "__main__":
             concurrency=args.concurrency,
             host_url=args.host_url,
             api_key=args.api_key,
+            max_output_tokens=args.max_output_tokens,
         )
     )
 
