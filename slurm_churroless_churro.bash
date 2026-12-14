@@ -19,8 +19,21 @@ source "${CHURROLESS_ENV_FILE:-.env}"
 
 set +eu
 TEMP_ARGS=("$@")
+GROUPED_RUN=0
 while [[ $# -gt 0 ]]; do
   case $1 in
+    --run-group-id)
+      GROUPED_RUN=1
+      if [[ -n "$2" ]]; then
+        shift 2
+      else
+        shift 1
+      fi
+      ;;
+    --run-group-id=*)
+      GROUPED_RUN=1
+      shift 1
+      ;;
     -c|--concurrency)
       if [[ -n "$2" ]]; then
         CHURROLESS_CONCURRENCY="$2"
@@ -76,18 +89,42 @@ uv sync
 
 export GGML_CUDA_P2P=1
 
+SERVER_PORT=9931
+PORT_LOCK_FILE=""
+if (( GROUPED_RUN )); then
+    command -v flock >/dev/null || { echo "flock is required for grouped runs" >&2; exit 1; }
+    mkdir -p runs
+    PORT_LOCKED=0
+    for attempt in {1..100}; do
+        SERVER_PORT=$(.venv/bin/python -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        PORT_LOCK_FILE="runs/.churroless_port_${SERVER_PORT}.lock"
+        exec {PORT_LOCK_FD}>"$PORT_LOCK_FILE"
+        if flock -n "$PORT_LOCK_FD"; then
+            PORT_LOCKED=1
+            break
+        fi
+        exec {PORT_LOCK_FD}>&-
+        PORT_LOCK_FILE=""
+    done
+    if (( ! PORT_LOCKED )); then
+        echo "Unable to reserve a local server port" >&2
+        exit 1
+    fi
+    set -- "$@" --host-url "http://127.0.0.1:${SERVER_PORT}"
+fi
+
 #    --split-mode tensor \
 llama-server \
-    --port 9931 \
+    --port "$SERVER_PORT" \
     --no-ui \
-    --parallel $CHURROLESS_CONCURRENCY \
-    -hf $CHURROLESS_MODEL \
+    --parallel "$CHURROLESS_CONCURRENCY" \
+    -hf "$CHURROLESS_MODEL" \
     > runs/llama-server_${JOB_ID}.log 2>&1 \
     &
 
 LLAMA_PID=$!
 
-trap 'kill "$LLAMA_PID" 2>/dev/null || true' EXIT
+trap 'kill "$LLAMA_PID" 2>/dev/null || true; [[ -n "${PORT_LOCK_FILE:-}" ]] && rm -f "$PORT_LOCK_FILE"' EXIT
 
 
 uv run churroless_churro.py "$@"
