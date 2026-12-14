@@ -1,6 +1,8 @@
 .idea/
 .venv/
+uv.lock
 outputs/
+runs/
 examples/**/
 !examples/mini_ballard/
 
