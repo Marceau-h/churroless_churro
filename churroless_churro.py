@@ -11,6 +11,8 @@ from time import perf_counter_ns
 from typing import Optional, List, Union, Tuple, AsyncGenerator, Never
 
 from PIL import Image
+from bs4 import BeautifulSoup
+from lxml import etree
 from openai import AsyncOpenAI
 from tqdm.asyncio import tqdm
 
@@ -188,6 +190,23 @@ def _hit_max_output_tokens(response, max_output_tokens: Optional[int]) -> bool:
     usage = getattr(response, "usage", None)
     output_tokens = getattr(usage, "output_tokens", None)
     return isinstance(output_tokens, int) and output_tokens >= max_output_tokens
+
+
+def validate_xml(xml_text: str) -> Tuple[bool, Optional[str]]:
+    if not xml_text or not xml_text.strip():
+        return False, "Empty XML output"
+    try:
+        etree.fromstring(xml_text.encode("utf-8"), parser=etree.XMLParser(recover=False))
+    except etree.XMLSyntaxError as exc:
+        return False, str(exc)
+    soup = BeautifulSoup(xml_text, "xml")
+    if soup.find() is None:
+        return False, "No XML root element found"
+    return True, None
+
+
+async def is_valid_xml(xml_text: str) -> Tuple[bool, Optional[str]]:
+    return await asyncio.to_thread(validate_xml, xml_text)
 
 
 async def do_one_image(
@@ -485,6 +504,23 @@ async def main(
 
     num_files_out = 0
     failed_files = []
+    invalid_xml_files = []
+    validation_tasks = []
+
+    async def check_output_xml(xml_text: str, image: ImageFile, xml_path: Path) -> None:
+        valid, xml_error = await is_valid_xml(xml_text)
+        if not valid:
+            warnings.warn(
+                f"Invalid XML output for {image} ({xml_path}): {xml_error}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            invalid_xml_files.append({
+                "file": str(image),
+                "output": xml_path.as_posix(),
+                "error": xml_error,
+            })
+
     async with AsyncOpenAI(
         base_url=host_url,
         api_key=api_key,
@@ -530,9 +566,14 @@ async def main(
                 continue
             image_output_dir = output_dir / result_image.output_subdir if result_image.output_subdir else output_dir
             image_output_dir.mkdir(parents=True, exist_ok=True)
-            with (image_output_dir / result_image.xml_name).open(mode="w", encoding="utf-8") as f:
+            xml_path = image_output_dir / result_image.xml_name
+            with xml_path.open(mode="w", encoding="utf-8") as f:
                 f.write(result_xml)
             num_files_out += 1
+            validation_tasks.append(asyncio.create_task(check_output_xml(result_xml, result_image, xml_path)))
+
+    if validation_tasks:
+        await asyncio.gather(*validation_tasks)
 
     if num_files_out == 0:
         first_error = failed_files[0]["error"] if failed_files else "unknown error"
@@ -551,6 +592,8 @@ async def main(
         "num_files_out": num_files_out,
         "num_files_failed": len(failed_files),
         "failed_files": failed_files,
+        "num_invalid_xml": len(invalid_xml_files),
+        "invalid_xml_files": invalid_xml_files,
 
         "host_url": host_url,
         "model": model,
