@@ -5,9 +5,9 @@ Pour plus d'informations sur l'utilisation de SACADO, vous pouvez consulter la d
 Aussi veillez à récupérer vos transcriptions car le dossier `/scratch/$USER` peut être nettoyé automatiquement.
 ### Installation
 #### uv
-````console
+```console
 curl -LsSf https://astral.sh/uv/install.sh | sh
-````
+```
 
 #### Cloner le repo
 ```console
@@ -55,6 +55,6 @@ Vous pouvez également surveiller l'avancement du traitement:
 - vous pouvez voir tous vos jobs en cours avec la commande `squeue -u $USER` (ou `myqueue` sur SACADO), vous y verrez le nom, le temps d'exécution, l'état et l'ID du job. À noter que le temps d'exécution peut rester à 0 pendant un certain temps, l'état du job vous indiquera alors la raison de l'attente, veuillez alors consulter la documentation de SACADO ou de slurm pour plus d'informations.
 - les logs du script sont dans le fichier `runs/churroless_churro_%j.out`, où `%j` est remplacé par l'ID du job que vous voyez dans la sortie de la commande `sbatch` ou dans la commande `squeue -u $USER`. Vous pouvez donc consulter le fichier de log avec la commande `cat runs/churroless_churro_<job_id>.out` ou `tail -f runs/churroless_churro_<job_id>.out` pour suivre l'avancement en temps réel.
 - vous pouvez également regarder les transcriptions générées dans le dossier `outputs` du repo, elles seront nommées avec le nom de l'image d'origine et l'extension `.xml`.
-- pour finir, les logs du serveur llama sont dans le fichier `runs/llama_server_%j.out`, où `%j` est remplacé par l'ID du job 
+- pour finir, les logs du serveur llama sont dans le fichier `runs/llama-server_%j.log`, où `%j` est remplacé par l'ID du job 
 
 Si vous rencontrez des problèmes, veillez à joindre les fichiers de log du script et du serveur llama à votre demande d'aide (en faisant attention aux premieres lignes du log churroless_churro qui contiennent toutes les variables d'environnement et donc potentiellement des clés d'API, vous pouvez les supprimer avant de partager le log).
