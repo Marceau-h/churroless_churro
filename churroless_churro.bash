@@ -42,7 +42,7 @@ set -- "${TEMP_ARGS[@]}"
 
 cd "$CHURROLESS_REPO_PATH"
 
-source .venv/bin/activate
+uv sync
 
 command -v llama-server >/dev/null || { echo "llama-server not found, PATH=$PATH" >&2; exit 1; }
 

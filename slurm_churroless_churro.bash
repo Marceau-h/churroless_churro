@@ -72,18 +72,12 @@ set +e
 
 module load cuda/13.0
 module load cudnn/9.17/cuda13
-module load python/3.12.10
 
 set -e
 
 JOB_ID=${SLURM_JOB_ID:-${SLURM_JOBID:-$$}}
 
-cd $CHURROLESS_REPO_PATH
-
-if [ ! -d ".venv" ]; then
-    uv venv
-    uv add --dev .
-fi
+cd "$CHURROLESS_REPO_PATH"
 
 uv sync
 
