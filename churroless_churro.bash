@@ -2,7 +2,7 @@
 
 set -xefaou pipefail
 
-source .env
+source "${CHURROLESS_ENV_FILE:-.env}"
 
 set +eu
 TEMP_ARGS=("$@")

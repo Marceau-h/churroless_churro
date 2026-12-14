@@ -15,7 +15,8 @@ export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK}
 
 set -xefaou pipefail
 
-source .env
+source "${CHURROLESS_ENV_FILE:-.env}"
+
 set +eu
 TEMP_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
