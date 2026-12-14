@@ -12,6 +12,7 @@ from typing import Optional, List, Union, Tuple, AsyncGenerator, Never
 
 from PIL import Image
 from bs4 import BeautifulSoup
+from filedetect import FileDetect, StemMode, TargetType
 from lxml import etree
 from openai import AsyncOpenAI
 from tqdm.asyncio import tqdm
@@ -366,22 +367,22 @@ def find_images(
     assert len(image_formats) > 0, "At least one image format must be specified"
     assert all(isinstance(fmt, ImageFormat) for fmt in image_formats), "All image formats must be valid ImageFormat values"
 
-    patterns = [f"{glob_prefix}{fmt.glob_pattern()}" for fmt in image_formats]
-    # + rapide mais marche pas sur sacado (trop vieux glob?)
-    # globiboulga = f"{{{','.join(patterns)}}}" if len(patterns) > 1 else patterns[0]
-    # image_paths = list(input_dir.glob(globiboulga))
-    # files = [ImageFile(path) for path in image_paths]
+    suffixes = {f".{fmt.value}" for fmt in image_formats}
+    stem_pattern = f"{glob_prefix}*" if glob_prefix else None
+    detector = FileDetect(
+        deep=0,
+        suffixes=suffixes,
+        only_stems=stem_pattern,
+        stem_mode=StemMode.glob,
+        case_sensitive=False,
+        target=TargetType.files,
+        follow_symlinks=True,
+    )
 
     files = []
     output_paths = set()
     for directory in directories:
-        paths = {
-            path
-            for pattern in patterns
-            for path in directory.glob(pattern, case_sensitive=False)
-            if path.is_file()
-        }
-        for path in sorted(paths):
+        for path in sorted(detector(directory)):
             image = ImageFile(path, directory.name if use_subdirs else None)
             output_path = (image.output_subdir, image.xml_name)
             if output_path in output_paths:
