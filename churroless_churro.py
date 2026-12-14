@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import warnings
 from io import BytesIO
 from os import environ
 from pathlib import Path
@@ -105,8 +106,9 @@ class ImageFormat(StrEnum):
 
 
 class ImageFile:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, output_subdir: Optional[str] = None):
         self.path = path
+        self.output_subdir = output_subdir
         self.format = ImageFormat.from_path(path)
         if self.format is None:
             raise ValueError(f"Unsupported image format for file {path}")
@@ -178,18 +180,20 @@ async def do_one_image(
         prompt: str,
         file: ImageFile,
 ) -> Tuple[str, ImageFile]:
-    response = await client.responses.create(
-        model=model,
-        input=[
+    image_url = await asyncio.to_thread(file.as_base64)
+    create_kwargs = {
+        "model": model,
+        "input": [
             {
                 "role": "user",
                 "content": [
                     {"type": "input_text", "text": prompt},
-                    {"type": "input_image", "image_url": file.as_base64()},
+                    {"type": "input_image", "image_url": image_url},
                 ],
             }
         ],
     )
+    }
 
     return response.output_text, file
 
@@ -240,15 +244,87 @@ async def do_multiple_images(
         yield await task
 
 
+def _validate_output_directories(directories: List[Path]) -> None:
+    names = set()
+    for directory in directories:
+        if not directory.name or directory.name == "params.json":
+            raise ValueError(f"Bad dir name {directory.name = !r}")
+        if directory.name in names:
+            raise ValueError(f"Dir name clashes {directory.name = !r}")
+        names.add(directory.name)
+
+
+def find_input_directories(root_dir: Union[str, Path], dir_glob: str, limit: Optional[int] = None) -> List[Path]:
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be a positive int")
+
+    root = Path(root_dir).absolute()
+    if not root.is_dir():
+        raise ValueError(f"Input root {root} is not a dir")
+    if not dir_glob or Path(dir_glob).is_absolute():
+        raise ValueError("Directory glob must be a non-empty relative pattern")
+
+    directories = sorted(path for path in root.glob(dir_glob) if path.is_dir())
+    if not directories:
+        raise ValueError(f"No directories match {dir_glob!r} in {root}")
+    if limit is not None:
+        directories = directories[:limit]
+
+    _validate_output_directories(directories)
+    return directories
+
+
 def find_images(
         input_dir: Union[str, Path, None] = None,
         image_formats: Optional[List[Union[ImageFormat]]] = None,
         glob_prefix: Optional[str] = None,
+        root_dir: Union[str, Path, None] = None,
+        dir_glob: Optional[str] = None,
+        limit: Optional[int] = None,
+        input_dirs: Optional[List[Union[str, Path]]] = None,
 ) -> Tuple[List[ImageFile], dict]:
-    if input_dir is None:
-        input_dir = environ.get("CHURROLESS_INPUT_DIR", "examples/mini_ballard")
-    input_dir = Path(input_dir)
-    assert input_dir.is_dir(), f"Input path {input_dir} is not a directory"
+    if input_dir is None and input_dirs is None and root_dir is None and dir_glob is None:
+        env_root = environ.get("CHURROLESS_ROOT_DIR") or None
+        env_glob = environ.get("CHURROLESS_DIR_GLOB") or None
+        if env_root is not None or env_glob is not None:
+            root_dir = env_root
+            dir_glob = env_glob
+
+    if (root_dir is None) != (dir_glob is None):
+        raise ValueError("Both root_dir and dir_glob must be provided")
+    if input_dirs is not None:
+        if input_dir is not None or root_dir is not None or limit is not None:
+            raise ValueError("input_dirs cannot be combined with input_dir, root_dir/dir_glob, or limit")
+        if not input_dirs:
+            raise ValueError("input_dirs must be a non-empty list")
+        directories = []
+        for path_like in input_dirs:
+            directory = Path(path_like).absolute()
+            if not directory.is_dir():
+                raise ValueError(f"Input path {directory} is not a directory")
+            directories.append(directory)
+        _validate_output_directories(directories)
+    elif root_dir is not None:
+        if input_dir is not None:
+            raise ValueError("input_dir cannot be combined with root_dir and dir_glob")
+        if limit is None:
+            env_limit = environ.get("CHURROLESS_DIR_LIMIT") or None
+            if env_limit is not None:
+                try:
+                    limit = int(env_limit)
+                except ValueError as exc:
+                    raise ValueError("CHURROLESS_DIR_LIMIT must be a positive integer") from exc
+        directories = find_input_directories(root_dir, dir_glob, limit=limit)
+    else:
+        if limit is not None:
+            raise ValueError("limit can only be used with root_dir and dir_glob")
+        if input_dir is None:
+            input_dir = environ.get("CHURROLESS_INPUT_DIR", "examples/mini_ballard")
+        input_dir = Path(input_dir)
+        assert input_dir.is_dir(), f"Input path {input_dir} is not a directory"
+        directories = [input_dir]
+
+    use_subdirs = root_dir is not None or input_dirs is not None
 
     if glob_prefix is None:
         glob_prefix = environ.get("CHURROLESS_GLOB_PREFIX", "")
@@ -265,17 +341,44 @@ def find_images(
     # image_paths = list(input_dir.glob(globiboulga))
     # files = [ImageFile(path) for path in image_paths]
 
-    files = set()
-    for pattern in patterns:
-        files |= {
-            ImageFile(path) for path in input_dir.glob(pattern, case_sensitive=False) if path.is_file()
+    files = []
+    output_paths = set()
+    for directory in directories:
+        paths = {
+            path
+            for pattern in patterns
+            for path in directory.glob(pattern, case_sensitive=False)
+            if path.is_file()
         }
+        for path in sorted(paths):
+            image = ImageFile(path, directory.name if use_subdirs else None)
+            output_path = (image.output_subdir, image.xml_name)
+            if output_path in output_paths:
+                if use_subdirs:
+                    raise ValueError(f"Multiple images would write to {directory.name}/{image.xml_name}")
+                warnings.warn(
+                    f"Multiple images share output filename {image.xml_name} in {directory}; later files will overwrite earlier XML outputs",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            output_paths.add(output_path)
+            files.append(image)
 
-    return list(files), {
-        "input_dir": input_dir.as_posix(),
+    params = {
         "image_formats": [fmt.value for fmt in image_formats],
         "glob_prefix": glob_prefix,
     }
+    if root_dir is not None:
+        params.update({
+            "root_dir": Path(root_dir).absolute().as_posix(),
+            "dir_glob": dir_glob,
+            "input_dirs": [directory.as_posix() for directory in directories],
+        })
+    elif input_dirs is not None:
+        params["input_dirs"] = [directory.as_posix() for directory in directories]
+    else:
+        params["input_dir"] = input_dir.as_posix()
+    return files, params
 
 
 async def main(
@@ -399,9 +502,15 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--input-dir", "-i",
-        default=environ.get("CHURROLESS_INPUT_DIR", "examples/mini_ballard"),
-        help="Directory containing input images (default: CHURROLESS_INPUT_DIR or 'examples/mini_ballard')"
+        action="append",
+        default=None,
+        help="Directory containing input images; repeat to process multiple directories into subdirectories (default: CHURROLESS_INPUT_DIR or 'examples/mini_ballard')"
     )
+    parser.add_argument("--root-dir", help="Root directory for the first-stage directory glob (default: CHURROLESS_ROOT_DIR)")
+    parser.add_argument("--dir-glob", help="Glob selecting input directories relative to --root-dir (default: CHURROLESS_DIR_GLOB)")
+    parser.add_argument("--limit", type=int, default=None, help="Process only the first N matched directories while using a root dir (default: CHURROLESS_DIR_LIMIT)")
+    parser.add_argument("--run-group-id", help="Identifier shared by jobs submitted together (default generates one)"
+    parser.add_argument("--params-file", default=None, help="Path for writing run metadata JSON (default: <output-dir>/params.json)")
     parser.add_argument(
         "--output-dir", "-o",
         default=None,
@@ -456,10 +565,9 @@ if __name__ == "__main__":
 
     # Parse image formats
     image_formats = [
-        ImageFormat(fmt.strip()) for fmt in args.image_formats.split(",") if fmt.strip()
+        ImageFormat(fmt.strip().lower()) for fmt in args.image_formats.split(",") if fmt.strip()
     ]
 
-    # Resolve output directory
     output_dir = args.output_dir
     if output_dir is None:
         base_out = environ.get("CHURROLESS_OUTPUT_DIR")
@@ -473,7 +581,6 @@ if __name__ == "__main__":
     else:
         output_dir = Path(output_dir)
 
-    # Resolve prompt
     import sys
 
     prompt = None
@@ -487,7 +594,6 @@ if __name__ == "__main__":
             prompt = piped_prompt
 
     if prompt is None:
-        # Fallback to env prompt file or prompt string
         env_prompt_file = environ.get("CHURROLESS_PROMPT_FILE", None)
         if env_prompt_file is not None:
             prompt = Path(env_prompt_file).read_text(encoding="utf-8")
@@ -497,14 +603,26 @@ if __name__ == "__main__":
                 "Transcribe the entirety of this historical document to XML format."
             )
 
-    # Find the images to process
-    input_files, params_find = find_images(
-        input_dir=args.input_dir,
-        image_formats=image_formats,
-        glob_prefix=args.glob_prefix,
-    )
+    if args.input_dir is None:
+        single_input_dir, multi_input_dirs = None, None
+    elif len(args.input_dir) == 1:
+        single_input_dir, multi_input_dirs = args.input_dir[0], None
+    else:
+        single_input_dir, multi_input_dirs = None, args.input_dir
 
-    # Run the main ATR loop
+    try:
+        input_files, params_find = find_images(
+            input_dir=single_input_dir,
+            image_formats=image_formats,
+            glob_prefix=args.glob_prefix,
+            root_dir=args.root_dir,
+            dir_glob=args.dir_glob,
+            limit=args.limit,
+            input_dirs=multi_input_dirs,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     params_run = asyncio.run(
         main(
             prompt=prompt,
@@ -517,14 +635,17 @@ if __name__ == "__main__":
         )
     )
 
-    # Save output parameters
     params = {
         **params_find,
         **params_run,
     }
+    if args.run_group_id is not None:
+        params["run_group_id"] = args.run_group_id
 
     output_dir = Path(params_run["output_dir"])
+    params_path = Path(args.params_file) if args.params_file is not None else output_dir / "params.json"
+    params_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with (output_dir / "params.json").open(mode="w", encoding="utf-8") as f:
+    with params_path.open(mode="w", encoding="utf-8") as f:
         json.dump(params, f, indent=4, ensure_ascii=False)
 
