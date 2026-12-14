@@ -8,4 +8,8 @@ dependencies = [
     "openai",
     "tqdm",
     "pillow",
+    "python-dotenv",
+    "filedetect>=0.2",
+    "beautifulsoup4",
+    "lxml",
 ]
