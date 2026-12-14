@@ -16,6 +16,8 @@ from lxml import etree
 from openai import AsyncOpenAI
 from tqdm.asyncio import tqdm
 
+from utils import find_input_directories, positive_int, validate_output_directories
+
 JOB_ID = environ.get("JOB_ID", environ.get("SLURM_JOB_ID", environ.get("SLURM_JOBID", None)))
 DATE = datetime.now().strftime('%Y%m%d_%H%M%S')
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
@@ -308,36 +310,6 @@ async def do_multiple_images(
         yield await task
 
 
-def _validate_output_directories(directories: List[Path]) -> None:
-    names = set()
-    for directory in directories:
-        if not directory.name or directory.name == "params.json":
-            raise ValueError(f"Bad dir name {directory.name = !r}")
-        if directory.name in names:
-            raise ValueError(f"Dir name clashes {directory.name = !r}")
-        names.add(directory.name)
-
-
-def find_input_directories(root_dir: Union[str, Path], dir_glob: str, limit: Optional[int] = None) -> List[Path]:
-    if limit is not None and limit <= 0:
-        raise ValueError("limit must be a positive int")
-
-    root = Path(root_dir).absolute()
-    if not root.is_dir():
-        raise ValueError(f"Input root {root} is not a dir")
-    if not dir_glob or Path(dir_glob).is_absolute():
-        raise ValueError("Directory glob must be a non-empty relative pattern")
-
-    directories = sorted(path for path in root.glob(dir_glob) if path.is_dir())
-    if not directories:
-        raise ValueError(f"No directories match {dir_glob!r} in {root}")
-    if limit is not None:
-        directories = directories[:limit]
-
-    _validate_output_directories(directories)
-    return directories
-
-
 def find_images(
         input_dir: Union[str, Path, None] = None,
         image_formats: Optional[List[ImageFormat]] = None,
@@ -367,17 +339,12 @@ def find_images(
             if not directory.is_dir():
                 raise ValueError(f"Input path {directory} is not a directory")
             directories.append(directory)
-        _validate_output_directories(directories)
+        validate_output_directories(directories)
     elif root_dir is not None:
         if input_dir is not None:
             raise ValueError("input_dir cannot be combined with root_dir and dir_glob")
         if limit is None:
-            env_limit = environ.get("CHURROLESS_DIR_LIMIT") or None
-            if env_limit is not None:
-                try:
-                    limit = int(env_limit)
-                except ValueError as exc:
-                    raise ValueError("CHURROLESS_DIR_LIMIT must be a positive integer") from exc
+            limit = positive_int(environ.get("CHURROLESS_DIR_LIMIT"), "CHURROLESS_DIR_LIMIT")
         directories = find_input_directories(root_dir, dir_glob, limit=limit)
     else:
         if limit is not None:
