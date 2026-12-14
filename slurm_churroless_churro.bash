@@ -113,6 +113,8 @@ if (( GROUPED_RUN )); then
     set -- "$@" --host-url "http://127.0.0.1:${SERVER_PORT}"
 fi
 
+command -v llama-server >/dev/null || { echo "llama-server not found, PATH=$PATH" >&2; exit 1; }
+
 #    --split-mode tensor \
 llama-server \
     --port "$SERVER_PORT" \

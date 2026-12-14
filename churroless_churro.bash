@@ -44,10 +44,12 @@ cd "$CHURROLESS_REPO_PATH"
 
 source .venv/bin/activate
 
+command -v llama-server >/dev/null || { echo "llama-server not found, PATH=$PATH" >&2; exit 1; }
+
 llama-server \
     --port 9931 \
-    --parallel ${CHURROLESS_CONCURRENCY:-10} \
-    -hf ${CHURROLESS_MODEL:-'mradermacher/churro-3B-GGUF:IQ4_XS'} &
+    --parallel "${CHURROLESS_CONCURRENCY:-10}" \
+    -hf "${CHURROLESS_MODEL:-mradermacher/churro-3B-GGUF:IQ4_XS}" &
 
 LLAMA_PID=$!
 
