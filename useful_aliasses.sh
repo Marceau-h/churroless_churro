@@ -8,8 +8,10 @@ set -efau
 
 GPU_PARTITION=gpu
 
+alias l="ls -lA --color=auto"
 alias wgpu="squeue -ap ${GPU_PARTITION} | grep --color=always -E '${USER}|$'"
-alias wwgpu="watch -cx bash -c $'squeue -ap ${GPU_PARTITION} | grep --color=always -E \'${USER}|$\''"
+alias wwgpu="watch -d -cx bash -c $'squeue -ap gpu | grep --color=always -E \'${USER}|$\''"
+alias my="myaccount && myreport && mydata"
 
 interactive_job() {
   cores=$1
