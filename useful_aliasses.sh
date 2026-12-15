@@ -8,8 +8,19 @@ set -efau
 
 GPU_PARTITION=gpu
 
-alias gpu='srun -c 1 -G 1 -n 1 -N 1 -p ${GPU_PARTITION} --time=2:0:0 --pty /bin/bash'
 alias wgpu="squeue -ap ${GPU_PARTITION} | grep --color=always -E '${USER}|$'"
 alias wwgpu="watch -cx bash -c $'squeue -ap ${GPU_PARTITION} | grep --color=always -E \'${USER}|$\''"
+
+interactive_job() {
+  cores=$1
+  time=$2
+  srun -c ${cores:-1} -n 1 -N 1 --time=${time:-2:0:0} --pty /bin/bash
+}
+
+gpu() {
+  cores=$1
+  time=$2
+  srun -c ${cores:-1} -G 1 -n 1 -N 1 -p ${GPU_PARTITION} --time=${time:-2:0:0} --pty /bin/bash
+}
 
 set +efau
