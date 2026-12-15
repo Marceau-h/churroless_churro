@@ -1,15 +1,19 @@
 from pathlib import Path
+from os.path import expandvars
 
 from filedetect import FileDetect, StemMode, TargetType
 
 
-def positive_int(raw: str | None, label: str, default: int | None = None) -> int | None:
+def positive_int(raw: str | int | None, label: str, default: int | None = None) -> int | None:
     if not raw:
         return default
-    try:
+    if isinstance(raw, str):
+        raw = expandvars(raw)
         value = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{label} must be a positive integer") from exc
+    elif isinstance(raw, int):
+        value = raw
+    else:
+        raise ValueError(f"{label} must be a positive integer")
     if value <= 0:
         raise ValueError(f"{label} must be positive")
     return value

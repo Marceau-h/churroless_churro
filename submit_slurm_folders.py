@@ -1,11 +1,12 @@
 import json
-import os
 import subprocess
 import sys
 from argparse import ArgumentParser
 from itertools import batched
 from pathlib import Path
 from uuid import uuid4
+from os import environ
+from os.path import expandvars
 
 from dotenv import load_dotenv
 
@@ -20,13 +21,14 @@ MANAGED_FLAGS = {
 
 
 def load_env_file(env_file: str | None) -> None:
-    env_file = env_file or os.environ.get("CHURROLESS_ENV_FILE")
+    env_file = env_file or environ.get("CHURROLESS_ENV_FILE")
+    env_file = expandvars(env_file) if env_file else None
     if env_file:
         env_path = Path(env_file)
         if not env_path.is_file():
             raise FileNotFoundError(f"Bad env file passed: {env_file}")
         load_dotenv(env_path, override=False)
-        os.environ["CHURROLESS_ENV_FILE"] = env_file
+        environ["CHURROLESS_ENV_FILE"] = env_file
     elif Path(".env").is_file():
         load_dotenv(".env", override=False)
     else:
@@ -140,16 +142,23 @@ def main() -> None:
     except FileNotFoundError as exc:
         parser.error(str(exc))
 
-    root_dir = args.root_dir or os.environ.get("CHURROLESS_ROOT_DIR")
-    dir_glob = args.dir_glob or os.environ.get("CHURROLESS_DIR_GLOB")
-    output_dir = args.output_dir or os.environ.get("CHURROLESS_OUTPUT_DIR")
+    root_dir = args.root_dir or environ.get("CHURROLESS_ROOT_DIR")
+    dir_glob = args.dir_glob or environ.get("CHURROLESS_DIR_GLOB")
+    output_dir = args.output_dir or environ.get("CHURROLESS_OUTPUT_DIR")
+
+    assert isinstance(root_dir, str) and root_dir, "--root-dir (or CHURROLESS_ROOT_DIR) is required"
+    assert isinstance(dir_glob, str) and dir_glob, "--dir-glob (or CHURROLESS_DIR_GLOB) is required"
+
+    root_dir = expandvars(root_dir)
+    dir_glob = expandvars(dir_glob)
+    output_dir = expandvars(output_dir) if output_dir else None
 
     if not root_dir or not dir_glob:
         parser.error("--root-dir (or CHURROLESS_ROOT_DIR) and --dir-glob (or CHURROLESS_DIR_GLOB) are required")
 
     try:
-        batch_size = positive_int(args.batch_size or os.environ.get("CHURROLESS_BATCH_SIZE"), "--batch-size (or CHURROLESS_BATCH_SIZE)", default=1) or 1
-        limit = positive_int(args.limit or os.environ.get("CHURROLESS_DIR_LIMIT"), "--limit (or CHURROLESS_DIR_LIMIT)")
+        batch_size = positive_int(args.batch_size or environ.get("CHURROLESS_BATCH_SIZE"), "--batch-size (or CHURROLESS_BATCH_SIZE)", default=1) or 1
+        limit = positive_int(args.limit or environ.get("CHURROLESS_DIR_LIMIT"), "--limit (or CHURROLESS_DIR_LIMIT)")
         directories = find_input_directories(root_dir, dir_glob, limit=limit)
     except ValueError as exc:
         parser.error(str(exc))
